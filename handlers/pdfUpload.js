@@ -6,7 +6,7 @@ const { setSession, getSession, clearSession } = require("../lib/session");
 const { buildActionKeyboard } = require("../lib/actions");
 
 const TEMP_DIR = path.join(__dirname, "..", "temp");
-const FILE_TTL_MS = 10 * 60 * 1000; // 10 minutes, matches /help text
+const FILE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 function downloadFile(url, destPath) {
   return new Promise((resolve, reject) => {
@@ -34,17 +34,13 @@ module.exports = (bot) => {
       doc.mime_type === "application/pdf" ||
       (doc.file_name && doc.file_name.toLowerCase().endsWith(".pdf"));
 
-    if (!isPdf) {
-      // Not a PDF — could be routed to "Any → PDF" flow later.
-      // For now, silently ignore other file types.
-      return;
-    }
+    if (!isPdf) return;
 
     try {
       const userId = ctx.from.id;
       const existingSession = getSession(userId);
 
-      // ---- MERGE MODE: add this PDF to the collection instead of showing menu ----
+      // ---- MERGE MODE ----
       if (existingSession && existingSession.awaiting === "merge_collect") {
         const fileLink = await ctx.telegram.getFileLink(doc.file_id);
         const safeName = `${userId}_${Date.now()}_${doc.file_name || "file.pdf"}`;
@@ -58,33 +54,23 @@ module.exports = (bot) => {
       }
 
       const fileLink = await ctx.telegram.getFileLink(doc.file_id);
-
       const safeName = `${userId}_${Date.now()}_${doc.file_name || "file.pdf"}`;
       const filePath = path.join(TEMP_DIR, safeName);
 
       await downloadFile(fileLink.href, filePath);
 
-      // Clear any previous pending session/file for this user
+      // Clear previous session
       const prev = existingSession;
       if (prev && prev.timeoutHandle) clearTimeout(prev.timeoutHandle);
+      if (prev && prev.menuMessageId) {
+        // delete old menu message if exists
+        ctx.telegram.deleteMessage(ctx.chat.id, prev.menuMessageId).catch(() => {});
+      }
       if (prev && prev.filePath && fs.existsSync(prev.filePath)) {
         fs.unlink(prev.filePath, () => {});
       }
 
-      // Auto-delete this file after 10 minutes for privacy
-      const timeoutHandle = setTimeout(() => {
-        fs.unlink(filePath, () => {});
-        clearSession(userId);
-      }, FILE_TTL_MS);
-
-      setSession(userId, {
-        filePath,
-        fileName: doc.file_name || "file.pdf",
-        fileId: doc.file_id,
-        timeoutHandle,
-      });
-
-      // Read page count (protected/corrupt PDFs will fail gracefully)
+      // Read page count
       let pageCount = "N/A";
       try {
         const pdfBytes = fs.readFileSync(filePath);
@@ -104,9 +90,34 @@ module.exports = (bot) => {
         "<b>Choose an action for your PDF:</b>\n\n" +
         "<i>File will be deleted in <b>10 minutes</b> for privacy.</i>";
 
-      await ctx.reply(detailsMessage, {
+      const sentMsg = await ctx.reply(detailsMessage, {
         parse_mode: "HTML",
         reply_markup: buildActionKeyboard().reply_markup,
+      });
+
+      // Auto-delete file + menu message after 10 minutes
+      const timeoutHandle = setTimeout(async () => {
+        fs.unlink(filePath, () => {});
+        clearSession(userId);
+
+        // Delete the menu message
+        ctx.telegram.deleteMessage(ctx.chat.id, sentMsg.message_id).catch(() => {});
+
+        // Send "file deleted" notification
+        ctx.telegram.sendMessage(
+          ctx.chat.id,
+          "❌ <b>File Automatically Deleted.</b>\nPlease upload the PDF again.",
+          { parse_mode: "HTML" }
+        ).catch(() => {});
+      }, FILE_TTL_MS);
+
+      setSession(userId, {
+        filePath,
+        fileName,
+        fileId: doc.file_id,
+        timeoutHandle,
+        menuMessageId: sentMsg.message_id,
+        chatId: ctx.chat.id,
       });
     } catch (err) {
       console.error("PDF upload error:", err);

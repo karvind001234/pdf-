@@ -14,12 +14,39 @@ const PROMPTS = {
   rename: "📛 Enter new filename (without .pdf).\n(Type /cancel to abort)",
   protect: "🔒 Enter a password to protect your PDF.\n(Type /cancel to abort)",
   split: "🔪 Enter page ranges to split (e.g. <code>1-3,4-6</code>), or type <code>each</code> for one page per file.\n(Type /cancel to abort)",
-  rotate: "🔄 Enter rotation angle: 90, 180, or 270.\n(Type /cancel to abort)",
-  watermark: "💧 Enter the watermark text.\n(Type /cancel to abort)",
+  watermark: "💧 Enter watermark text.\n(Type /cancel to abort)",
   extract_pages: "📄 Enter page numbers/ranges to extract (e.g. <code>1,3,5-7</code>).\n(Type /cancel to abort)",
   delete_pages: "🗑 Enter page numbers/ranges to delete (e.g. <code>2,4-5</code>).\n(Type /cancel to abort)",
   add_link: "🔗 Enter the URL to add as a link.\n(Type /cancel to abort)",
 };
+
+// Helper: send processing message, edit it, then delete after file delivery
+async function sendProcessingFlow(ctx, task) {
+  // Step 1: send "Processing"
+  const processingMsg = await ctx.reply("⏳ <b>Processing your PDF...</b>", { parse_mode: "HTML" });
+
+  // Step 2: edit to "Please wait"
+  await ctx.telegram.editMessageText(
+    ctx.chat.id,
+    processingMsg.message_id,
+    null,
+    "🤚 <b>Please wait.</b>",
+    { parse_mode: "HTML" }
+  );
+
+  // Step 3: run the task
+  const result = await task();
+
+  // Step 4: delete the processing message
+  await ctx.telegram.deleteMessage(ctx.chat.id, processingMsg.message_id).catch(() => {});
+
+  return result;
+}
+
+// Helper: ForceReply keyboard
+function forceReply() {
+  return { reply_markup: { force_reply: true, selective: true } };
+}
 
 module.exports = (bot) => {
   bot.action(/action:(.+)/, async (ctx) => {
@@ -36,7 +63,27 @@ module.exports = (bot) => {
     // ---- Actions that need a text reply first ----
     if (PROMPTS[actionId]) {
       setAwaiting(ctx.from.id, actionId);
-      return ctx.reply(PROMPTS[actionId], { parse_mode: "HTML" });
+      return ctx.reply(PROMPTS[actionId], { parse_mode: "HTML", ...forceReply() });
+    }
+
+    // ---- ROTATE: show inline keyboard with angle buttons ----
+    if (actionId === "rotate") {
+      setAwaiting(ctx.from.id, "rotate");
+      return ctx.reply("🔄 <b>Select the rotation angle (clockwise):</b>", {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "90°", callback_data: "rotate_angle:90" },
+              { text: "180°", callback_data: "rotate_angle:180" },
+              { text: "270°", callback_data: "rotate_angle:270" },
+            ],
+            [
+              { text: "❌ Cancel", callback_data: "rotate_angle:cancel", style: "danger" },
+            ],
+          ],
+        },
+      });
     }
 
     // ---- MERGE: special multi-file collection flow ----
@@ -51,102 +98,112 @@ module.exports = (bot) => {
     // ---- Instant actions (no input needed) ----
     try {
       if (actionId === "info") {
-        await ctx.reply("⏳ Processing your PDF... Please wait.");
-        const info = await tools.getPdfInfo(session.filePath);
-        const message =
-          "<b>📊 PDF Statistics:</b>\n" +
-          `<b>📄 Name:</b> ${session.fileName}\n` +
-          `<b>📃 Pages:</b> ${info.pageCount}\n` +
-          `<b>💾 Size:</b> ${info.sizeMb} MB\n` +
-          `<b>🖊️ Creator:</b> ${info.creator}\n` +
-          `<b>⚙️ Producer:</b> ${info.producer}\n` +
-          `<b>📅 Creation Date:</b> ${info.creationDate}`;
-        await ctx.reply(message, { parse_mode: "HTML" });
+        await sendProcessingFlow(ctx, async () => {
+          const info = await tools.getPdfInfo(session.filePath);
+          const message =
+            "<b>📊 PDF Statistics:</b>\n" +
+            `<b>📄 Name:</b> ${session.fileName}\n` +
+            `<b>📃 Pages:</b> ${info.pageCount}\n` +
+            `<b>💾 Size:</b> ${info.sizeMb} MB\n` +
+            `<b>🖊️ Creator:</b> ${info.creator}\n` +
+            `<b>📅 Creation Date:</b> ${info.creationDate}`;
+          await ctx.reply(message, { parse_mode: "HTML" });
+        });
         await statsStore.incrementProcessed(ctx.from.id);
         return;
       }
 
       if (actionId === "to_images") {
-        await ctx.reply("⏳ Processing your PDF... Please wait.");
-        const images = await tools.pdfToImages(session.filePath, ctx.from.id);
-        await ctx.reply(`✅ PDF converted to ${images.length} images!`);
-        for (let i = 0; i < images.length; i++) {
-          await ctx.replyWithPhoto({ source: images[i] }, { caption: `🖼️ Page ${i + 1} as image.` });
-          fs.unlink(images[i], () => {});
-        }
+        await sendProcessingFlow(ctx, async () => {
+          const images = await tools.pdfToImages(session.filePath, ctx.from.id);
+          await ctx.reply(`✅ <b>PDF converted to ${images.length} images!</b>`, { parse_mode: "HTML" });
+          for (let i = 0; i < images.length; i++) {
+            await ctx.replyWithPhoto({ source: images[i] }, { caption: `🖼️ Page ${i + 1} as image.` });
+            fs.unlink(images[i], () => {});
+          }
+        });
         await statsStore.incrementProcessed(ctx.from.id);
         return;
       }
 
       if (actionId === "compress") {
-        await ctx.reply("⏳ Processing your PDF... Please wait.");
-        const outPath = await tools.compressPdf(session.filePath, ctx.from.id);
-        const beforeKb = (fs.statSync(session.filePath).size / 1024).toFixed(1);
-        const afterKb = (fs.statSync(outPath).size / 1024).toFixed(1);
-        await ctx.reply(`✅ PDF compressed! (${beforeKb} KB → ${afterKb} KB)`);
-        await ctx.replyWithDocument({ source: outPath, filename: "compressed_" + session.fileName });
-        fs.unlink(outPath, () => {});
+        await sendProcessingFlow(ctx, async () => {
+          const outPath = await tools.compressPdf(session.filePath, ctx.from.id);
+          const beforeKb = (fs.statSync(session.filePath).size / 1024).toFixed(1);
+          const afterKb = (fs.statSync(outPath).size / 1024).toFixed(1);
+          await ctx.reply(
+            `✅ <b>PDF compressed!</b> <i>(${beforeKb} KB → ${afterKb} KB)</i>`,
+            { parse_mode: "HTML" }
+          );
+          await ctx.replyWithDocument({ source: outPath, filename: "compressed_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        });
         await statsStore.incrementProcessed(ctx.from.id);
         return;
       }
 
       if (actionId === "extract_text") {
-        await ctx.reply("⏳ Processing your PDF... Please wait.");
-        const text = await tools.extractText(session.filePath);
-        if (!text.trim()) {
-          await ctx.reply("⚠️ No extractable text was found in this PDF (it may be a scanned image).");
-        } else if (text.length <= 3500) {
-          await ctx.reply(`✅ Text extracted:\n\n<code>${escapeHtml(text)}</code>`, { parse_mode: "HTML" });
-        } else {
-          const txtPath = session.filePath.replace(/\.pdf$/i, "") + "_extracted.txt";
-          fs.writeFileSync(txtPath, text);
-          await ctx.reply("✅ Text extracted (sending as a text file since it's long):");
-          await ctx.replyWithDocument({ source: txtPath, filename: "extracted_text.txt" });
-          fs.unlink(txtPath, () => {});
-        }
+        await sendProcessingFlow(ctx, async () => {
+          const text = await tools.extractText(session.filePath);
+          if (!text.trim()) {
+            await ctx.reply("⚠️ No extractable text was found in this PDF (it may be a scanned image).");
+          } else if (text.length <= 3500) {
+            await ctx.reply(`✅ <b>Text extracted:</b>\n\n<code>${escapeHtml(text)}</code>`, { parse_mode: "HTML" });
+          } else {
+            const txtPath = session.filePath.replace(/\.pdf$/i, "") + "_extracted.txt";
+            fs.writeFileSync(txtPath, text);
+            await ctx.reply("✅ <b>Text extracted</b> <i>(sending as file — it's long):</i>", { parse_mode: "HTML" });
+            await ctx.replyWithDocument({ source: txtPath, filename: "extracted_text.txt" });
+            fs.unlink(txtPath, () => {});
+          }
+        });
         await statsStore.incrementProcessed(ctx.from.id);
         return;
       }
 
       if (actionId === "grayscale") {
-        await ctx.reply("⏳ Processing your PDF... Please wait.");
-        const outPath = await tools.toGrayscale(session.filePath, ctx.from.id);
-        await ctx.reply("✅ PDF converted to grayscale!");
-        await ctx.replyWithDocument({ source: outPath, filename: "grayscale_" + session.fileName });
-        fs.unlink(outPath, () => {});
+        await sendProcessingFlow(ctx, async () => {
+          const outPath = await tools.toGrayscale(session.filePath, ctx.from.id);
+          await ctx.reply("✅ <b>PDF converted to grayscale!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "grayscale_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        });
         await statsStore.incrementProcessed(ctx.from.id);
         return;
       }
 
       if (actionId === "dark_mode") {
-        await ctx.reply("⏳ Processing your PDF... Please wait.");
-        const outPath = await tools.toDarkMode(session.filePath, ctx.from.id);
-        await ctx.reply("✅ PDF converted to dark mode!");
-        await ctx.replyWithDocument({ source: outPath, filename: "darkmode_" + session.fileName });
-        fs.unlink(outPath, () => {});
+        await sendProcessingFlow(ctx, async () => {
+          const outPath = await tools.toDarkMode(session.filePath, ctx.from.id);
+          await ctx.reply("✅ <b>PDF converted to dark mode!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "darkmode_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        });
         await statsStore.incrementProcessed(ctx.from.id);
         return;
       }
 
       if (actionId === "remove_link") {
-        await ctx.reply("⏳ Processing your PDF... Please wait.");
-        const outPath = await tools.removeLinks(session.filePath, ctx.from.id);
-        await ctx.reply("✅ Links removed from PDF!");
-        await ctx.replyWithDocument({ source: outPath, filename: "nolinks_" + session.fileName });
-        fs.unlink(outPath, () => {});
+        await sendProcessingFlow(ctx, async () => {
+          const outPath = await tools.removeLinks(session.filePath, ctx.from.id);
+          await ctx.reply("✅ <b>Links removed from PDF!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "nolinks_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        });
         await statsStore.incrementProcessed(ctx.from.id);
         return;
       }
 
       if (actionId === "pdf_to_doc") {
-        await ctx.reply("⏳ Processing your PDF... Please wait.");
-        const outPath = await tools.pdfToDoc(session.filePath, ctx.from.id);
-        await ctx.reply("✅ PDF converted to Word document!");
-        await ctx.replyWithDocument({
-          source: outPath,
-          filename: session.fileName.replace(/\.pdf$/i, "") + ".docx",
+        await sendProcessingFlow(ctx, async () => {
+          const outPath = await tools.pdfToDoc(session.filePath, ctx.from.id);
+          await ctx.reply("✅ <b>PDF converted to Word document!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({
+            source: outPath,
+            filename: session.fileName.replace(/\.pdf$/i, "") + ".docx",
+          });
+          fs.unlink(outPath, () => {});
         });
-        fs.unlink(outPath, () => {});
         await statsStore.incrementProcessed(ctx.from.id);
         return;
       }
@@ -155,11 +212,49 @@ module.exports = (bot) => {
       return ctx.reply("⚠️ Something went wrong while processing this PDF. Please try again.");
     }
 
-    // ---- Fallback (shouldn't normally hit) ----
+    // ---- Fallback ----
     await ctx.reply(
       `🔧 <b>${action ? action.label : actionId}</b> is still being built. It'll be ready soon!`,
       { parse_mode: "HTML" }
     );
+  });
+
+  // ---- Rotate angle inline keyboard handler ----
+  bot.action(/rotate_angle:(.+)/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const val = ctx.match[1];
+
+    if (val === "cancel") {
+      clearAwaiting(ctx.from.id);
+      await ctx.deleteMessage().catch(() => {});
+      return ctx.reply("❌ Cancelled.");
+    }
+
+    const deg = parseInt(val, 10);
+    const session = getSession(ctx.from.id);
+
+    if (!session) {
+      return ctx.reply("⚠️ Session expired. Please send the PDF again.");
+    }
+
+    clearAwaiting(ctx.from.id);
+    await ctx.deleteMessage().catch(() => {});
+
+    try {
+      await sendProcessingFlow(ctx, async () => {
+        const outPath = await tools.rotatePdf(session.filePath, deg, ctx.from.id);
+        await ctx.reply(
+          `✅ <b>PDF rotated!</b> <i>(${deg}° clockwise)</i>`,
+          { parse_mode: "HTML" }
+        );
+        await ctx.replyWithDocument({ source: outPath, filename: "rotated_" + session.fileName });
+        fs.unlink(outPath, () => {});
+      });
+      await statsStore.incrementProcessed(ctx.from.id);
+    } catch (e) {
+      console.error("❌ rotate error:", e);
+      await ctx.reply("⚠️ Something went wrong while rotating. Please try again.");
+    }
   });
 
   // ---- Handles text replies for actions awaiting input ----
@@ -174,77 +269,70 @@ module.exports = (bot) => {
     clearAwaiting(ctx.from.id);
 
     try {
-      await ctx.reply("⏳ Processing your PDF... Please wait.");
-
-      if (awaiting === "rename") {
-        const { newPath, newFileName } = tools.renamePdf(session.filePath, input);
-        await ctx.reply("✅ PDF renamed successfully!");
-        await ctx.replyWithDocument({ source: newPath, filename: newFileName }, { caption: `📛 Renamed PDF to: ${newFileName}` });
-        fs.unlink(newPath, () => {});
-      }
-
-      else if (awaiting === "protect") {
-        const outPath = await tools.protectPdf(session.filePath, input, ctx.from.id);
-        await ctx.reply("✅ PDF password protected!");
-        await ctx.replyWithDocument({ source: outPath, filename: "protected_" + session.fileName });
-        fs.unlink(outPath, () => {});
-      }
-
-      else if (awaiting === "rotate") {
-        const deg = parseInt(input, 10);
-        if (![90, 180, 270].includes(deg)) {
-          return ctx.reply("⚠️ Only 90, 180, or 270 are allowed. Please tap the button again.");
+      await sendProcessingFlow(ctx, async () => {
+        if (awaiting === "rename") {
+          const { newPath, newFileName } = tools.renamePdf(session.filePath, input);
+          await ctx.reply("✅ <b>PDF renamed successfully!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument(
+            { source: newPath, filename: newFileName },
+            { caption: `📛 Renamed to: <b>${newFileName}</b>`, parse_mode: "HTML" }
+          );
+          fs.unlink(newPath, () => {});
         }
-        const outPath = await tools.rotatePdf(session.filePath, deg, ctx.from.id);
-        await ctx.reply(`✅ PDF rotated by ${deg}°!`);
-        await ctx.replyWithDocument({ source: outPath, filename: "rotated_" + session.fileName });
-        fs.unlink(outPath, () => {});
-      }
 
-      else if (awaiting === "watermark") {
-        const outPath = await tools.addWatermark(session.filePath, input, ctx.from.id);
-        await ctx.reply("✅ Watermark added!");
-        await ctx.replyWithDocument({ source: outPath, filename: "watermarked_" + session.fileName });
-        fs.unlink(outPath, () => {});
-      }
-
-      else if (awaiting === "extract_pages") {
-        const outPath = await tools.extractPages(session.filePath, input, ctx.from.id);
-        await ctx.reply("✅ Pages extracted!");
-        await ctx.replyWithDocument({ source: outPath, filename: "extracted_pages_" + session.fileName });
-        fs.unlink(outPath, () => {});
-      }
-
-      else if (awaiting === "delete_pages") {
-        const outPath = await tools.deletePages(session.filePath, input, ctx.from.id);
-        await ctx.reply("✅ Pages deleted!");
-        await ctx.replyWithDocument({ source: outPath, filename: "pages_deleted_" + session.fileName });
-        fs.unlink(outPath, () => {});
-      }
-
-      else if (awaiting === "add_link") {
-        if (!/^https?:\/\//i.test(input)) {
-          return ctx.reply("⚠️ Please provide a valid URL starting with http:// or https://. Tap the button again.");
+        else if (awaiting === "protect") {
+          const outPath = await tools.protectPdf(session.filePath, input, ctx.from.id);
+          await ctx.reply("✅ <b>PDF password protected!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "protected_" + session.fileName });
+          fs.unlink(outPath, () => {});
         }
-        const outPath = await tools.addLink(session.filePath, input, ctx.from.id);
-        await ctx.reply("✅ Link added to PDF!");
-        await ctx.replyWithDocument({ source: outPath, filename: "linked_" + session.fileName });
-        fs.unlink(outPath, () => {});
-      }
 
-      else if (awaiting === "split") {
-        const outputs = await tools.splitPdf(session.filePath, input, ctx.from.id);
-        await ctx.reply(`✅ PDF split into ${outputs.length} files!`);
-        for (let i = 0; i < outputs.length; i++) {
-          await ctx.replyWithDocument({ source: outputs[i], filename: `split_${i + 1}.pdf` });
-          fs.unlink(outputs[i], () => {});
+        else if (awaiting === "watermark") {
+          const outPath = await tools.addWatermark(session.filePath, input, ctx.from.id);
+          await ctx.reply("✅ <b>Watermark added!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "watermarked_" + session.fileName });
+          fs.unlink(outPath, () => {});
         }
-      }
+
+        else if (awaiting === "extract_pages") {
+          const outPath = await tools.extractPages(session.filePath, input, ctx.from.id);
+          await ctx.reply("✅ <b>Pages extracted!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "extracted_pages_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        }
+
+        else if (awaiting === "delete_pages") {
+          const outPath = await tools.deletePages(session.filePath, input, ctx.from.id);
+          await ctx.reply("✅ <b>Pages deleted!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "pages_deleted_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        }
+
+        else if (awaiting === "add_link") {
+          if (!/^https?:\/\//i.test(input)) {
+            clearAwaiting(ctx.from.id);
+            return ctx.reply("⚠️ Please provide a valid URL starting with http:// or https://. Tap the button again.");
+          }
+          const outPath = await tools.addLink(session.filePath, input, ctx.from.id);
+          await ctx.reply("✅ <b>Link added to PDF!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "linked_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        }
+
+        else if (awaiting === "split") {
+          const outputs = await tools.splitPdf(session.filePath, input, ctx.from.id);
+          await ctx.reply(`✅ <b>PDF split into ${outputs.length} files!</b>`, { parse_mode: "HTML" });
+          for (let i = 0; i < outputs.length; i++) {
+            await ctx.replyWithDocument({ source: outputs[i], filename: `split_${i + 1}.pdf` });
+            fs.unlink(outputs[i], () => {});
+          }
+        }
+      });
 
       await statsStore.incrementProcessed(ctx.from.id);
     } catch (e) {
       console.error(`❌ ${awaiting} error:`, e);
-      await ctx.reply("⚠️ Something went wrong. Please check your input/range and try again.");
+      await ctx.reply("⚠️ Something went wrong. Please check your input and try again.");
     }
   });
 
@@ -259,12 +347,13 @@ module.exports = (bot) => {
     }
 
     clearAwaiting(ctx.from.id);
-    await ctx.reply("⏳ Processing your PDF... Please wait.");
     try {
-      const outPath = await tools.mergePdfs(session.mergeFiles, ctx.from.id);
-      await ctx.reply(`✅ ${session.mergeFiles.length} PDFs merged successfully!`);
-      await ctx.replyWithDocument({ source: outPath, filename: "merged.pdf" });
-      fs.unlink(outPath, () => {});
+      await sendProcessingFlow(ctx, async () => {
+        const outPath = await tools.mergePdfs(session.mergeFiles, ctx.from.id);
+        await ctx.reply(`✅ <b>${session.mergeFiles.length} PDFs merged successfully!</b>`, { parse_mode: "HTML" });
+        await ctx.replyWithDocument({ source: outPath, filename: "merged.pdf" });
+        fs.unlink(outPath, () => {});
+      });
       await statsStore.incrementProcessed(ctx.from.id);
     } catch (e) {
       console.error("❌ merge error:", e);
