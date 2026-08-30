@@ -1,0 +1,20 @@
+{
+  "name": "pdf-bot",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.112.4",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "pdf-lib": "^1.17.1",
+    "telegraf": "^4.16.3"
+  }
+}
