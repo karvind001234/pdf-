@@ -1,5 +1,5 @@
 # Node.js base image
-FROM node:20-slim
+FROM node:22-slim
 
 # Install system tools required by our PDF processing features:
 # - qpdf: compress, rotate, protect, extract/delete pages, split
