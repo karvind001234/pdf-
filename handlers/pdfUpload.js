@@ -46,7 +46,6 @@ module.exports = (bot) => {
         const safeName = `${userId}_${Date.now()}_${doc.file_name || "file.pdf"}`;
         const filePath = path.join(TEMP_DIR, safeName);
         await downloadFile(fileLink.href, filePath);
-
         existingSession.mergeFiles.push(filePath);
         return ctx.reply(
           `✅ Added (${existingSession.mergeFiles.length} files so far). Send more, or type /done when finished.`
@@ -56,18 +55,17 @@ module.exports = (bot) => {
       const fileLink = await ctx.telegram.getFileLink(doc.file_id);
       const safeName = `${userId}_${Date.now()}_${doc.file_name || "file.pdf"}`;
       const filePath = path.join(TEMP_DIR, safeName);
-
       await downloadFile(fileLink.href, filePath);
 
       // Clear previous session
-      const prev = existingSession;
-      if (prev && prev.timeoutHandle) clearTimeout(prev.timeoutHandle);
-      if (prev && prev.menuMessageId) {
-        // delete old menu message if exists
-        ctx.telegram.deleteMessage(ctx.chat.id, prev.menuMessageId).catch(() => {});
-      }
-      if (prev && prev.filePath && fs.existsSync(prev.filePath)) {
-        fs.unlink(prev.filePath, () => {});
+      if (existingSession) {
+        if (existingSession.timeoutHandle) clearTimeout(existingSession.timeoutHandle);
+        if (existingSession.menuMessageId) {
+          ctx.telegram.deleteMessage(ctx.chat.id, existingSession.menuMessageId).catch(() => {});
+        }
+        if (existingSession.filePath && fs.existsSync(existingSession.filePath)) {
+          fs.unlink(existingSession.filePath, () => {});
+        }
       }
 
       // Read page count
@@ -95,7 +93,7 @@ module.exports = (bot) => {
         reply_markup: buildActionKeyboard().reply_markup,
       });
 
-      // Auto-delete file + menu message after 10 minutes
+      // Auto-delete after 10 minutes
       const timeoutHandle = setTimeout(async () => {
         fs.unlink(filePath, () => {});
         clearSession(userId);
@@ -103,10 +101,10 @@ module.exports = (bot) => {
         // Delete the menu message
         ctx.telegram.deleteMessage(ctx.chat.id, sentMsg.message_id).catch(() => {});
 
-        // Send "file deleted" notification
+        // Send expiry notification
         ctx.telegram.sendMessage(
           ctx.chat.id,
-          "❌ <b>File Automatically Deleted.</b>\nPlease upload the PDF again.",
+          "⏳ <b>Time's up!</b> The file took a coffee break and left. Please upload a fresh PDF.",
           { parse_mode: "HTML" }
         ).catch(() => {});
       }, FILE_TTL_MS);

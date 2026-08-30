@@ -4,28 +4,27 @@ const {
   setAwaiting,
   clearAwaiting,
   setSession,
+  setPromptMessageId,
 } = require("../lib/session");
 const { ACTIONS } = require("../lib/actions");
 const tools = require("../lib/pdfTools");
 const statsStore = require("../lib/statsStore");
 
-// Prompts shown when an action needs a text reply from the user
+// Formatted prompts
 const PROMPTS = {
-  rename: "📛 Enter new filename (without .pdf).\n(Type /cancel to abort)",
-  protect: "🔒 Enter a password to protect your PDF.\n(Type /cancel to abort)",
-  split: "🔪 Enter page ranges to split (e.g. <code>1-3,4-6</code>), or type <code>each</code> for one page per file.\n(Type /cancel to abort)",
-  watermark: "💧 Enter watermark text.\n(Type /cancel to abort)",
-  extract_pages: "📄 Enter page numbers/ranges to extract (e.g. <code>1,3,5-7</code>).\n(Type /cancel to abort)",
-  delete_pages: "🗑 Enter page numbers/ranges to delete (e.g. <code>2,4-5</code>).\n(Type /cancel to abort)",
-  add_link: "🔗 Enter the URL to add as a link.\n(Type /cancel to abort)",
+  rename:        "<b>📛 Enter new filename</b> (without .pdf)\n<i>(Type /cancel to abort)</i>",
+  protect:       "<b>🔒 Enter a password to protect your PDF.</b>\n<i>(Type /cancel to abort)</i>",
+  split:         "<b>🔪 Enter page ranges to split</b> (e.g. <code>1-3,4-6</code>), or type <code>each</code> for one page per file.\n<i>(Type /cancel to abort)</i>",
+  watermark:     "<b>💧 Enter watermark text.</b>\n<i>(Type /cancel to abort)</i>",
+  extract_pages: "<b>📄 Enter page numbers/ranges to extract</b> (e.g. <code>1,3,5-7</code>)\n<i>(Type /cancel to abort)</i>",
+  delete_pages:  "<b>🗑 Enter page numbers/ranges to delete</b> (e.g. <code>2,4-5</code>)\n<i>(Type /cancel to abort)</i>",
+  add_link:      "<b>🔗 Enter the URL to add as a link.</b>\n<i>(Type /cancel to abort)</i>",
 };
 
-// Helper: send processing message, edit it, then delete after file delivery
+// Send ⏳ → edit to 🤚 → run task → delete processing msg
 async function sendProcessingFlow(ctx, task) {
-  // Step 1: send "Processing"
   const processingMsg = await ctx.reply("⏳ <b>Processing your PDF...</b>", { parse_mode: "HTML" });
 
-  // Step 2: edit to "Please wait"
   await ctx.telegram.editMessageText(
     ctx.chat.id,
     processingMsg.message_id,
@@ -34,16 +33,23 @@ async function sendProcessingFlow(ctx, task) {
     { parse_mode: "HTML" }
   );
 
-  // Step 3: run the task
-  const result = await task();
+  await task();
 
-  // Step 4: delete the processing message
   await ctx.telegram.deleteMessage(ctx.chat.id, processingMsg.message_id).catch(() => {});
-
-  return result;
 }
 
-// Helper: ForceReply keyboard
+// Delete prompt + user message, then run processing
+async function sendProcessingFlowWithCleanup(ctx, promptMessageId, task) {
+  // Delete bot's prompt message
+  if (promptMessageId) {
+    await ctx.telegram.deleteMessage(ctx.chat.id, promptMessageId).catch(() => {});
+  }
+  // Delete user's reply message
+  await ctx.telegram.deleteMessage(ctx.chat.id, ctx.message.message_id).catch(() => {});
+
+  await sendProcessingFlow(ctx, task);
+}
+
 function forceReply() {
   return { reply_markup: { force_reply: true, selective: true } };
 }
@@ -60,13 +66,15 @@ module.exports = (bot) => {
       return ctx.reply("⚠️ This file has expired (10 min limit). Please send the PDF again.");
     }
 
-    // ---- Actions that need a text reply first ----
+    // ---- Actions that need text reply ----
     if (PROMPTS[actionId]) {
       setAwaiting(ctx.from.id, actionId);
-      return ctx.reply(PROMPTS[actionId], { parse_mode: "HTML", ...forceReply() });
+      const sent = await ctx.reply(PROMPTS[actionId], { parse_mode: "HTML", ...forceReply() });
+      setPromptMessageId(ctx.from.id, sent.message_id);
+      return;
     }
 
-    // ---- ROTATE: show inline keyboard with angle buttons ----
+    // ---- ROTATE: inline keyboard ----
     if (actionId === "rotate") {
       setAwaiting(ctx.from.id, "rotate");
       return ctx.reply("🔄 <b>Select the rotation angle (clockwise):</b>", {
@@ -86,7 +94,7 @@ module.exports = (bot) => {
       });
     }
 
-    // ---- MERGE: special multi-file collection flow ----
+    // ---- MERGE ----
     if (actionId === "merge") {
       setSession(ctx.from.id, { mergeFiles: [session.filePath] });
       setAwaiting(ctx.from.id, "merge_collect");
@@ -95,7 +103,7 @@ module.exports = (bot) => {
       );
     }
 
-    // ---- Instant actions (no input needed) ----
+    // ---- Instant actions ----
     try {
       if (actionId === "info") {
         await sendProcessingFlow(ctx, async () => {
@@ -118,7 +126,7 @@ module.exports = (bot) => {
           const images = await tools.pdfToImages(session.filePath, ctx.from.id);
           await ctx.reply(`✅ <b>PDF converted to ${images.length} images!</b>`, { parse_mode: "HTML" });
           for (let i = 0; i < images.length; i++) {
-            await ctx.replyWithPhoto({ source: images[i] }, { caption: `🖼️ Page ${i + 1} as image.` });
+            await ctx.replyWithPhoto({ source: images[i] }, { caption: `🖼️ Page ${i + 1}` });
             fs.unlink(images[i], () => {});
           }
         });
@@ -146,7 +154,7 @@ module.exports = (bot) => {
         await sendProcessingFlow(ctx, async () => {
           const text = await tools.extractText(session.filePath);
           if (!text.trim()) {
-            await ctx.reply("⚠️ No extractable text was found in this PDF (it may be a scanned image).");
+            await ctx.reply("⚠️ No extractable text found (may be a scanned image).");
           } else if (text.length <= 3500) {
             await ctx.reply(`✅ <b>Text extracted:</b>\n\n<code>${escapeHtml(text)}</code>`, { parse_mode: "HTML" });
           } else {
@@ -212,14 +220,13 @@ module.exports = (bot) => {
       return ctx.reply("⚠️ Something went wrong while processing this PDF. Please try again.");
     }
 
-    // ---- Fallback ----
     await ctx.reply(
       `🔧 <b>${action ? action.label : actionId}</b> is still being built. It'll be ready soon!`,
       { parse_mode: "HTML" }
     );
   });
 
-  // ---- Rotate angle inline keyboard handler ----
+  // ---- Rotate angle handler ----
   bot.action(/rotate_angle:(.+)/, async (ctx) => {
     await ctx.answerCbQuery();
     const val = ctx.match[1];
@@ -232,10 +239,7 @@ module.exports = (bot) => {
 
     const deg = parseInt(val, 10);
     const session = getSession(ctx.from.id);
-
-    if (!session) {
-      return ctx.reply("⚠️ Session expired. Please send the PDF again.");
-    }
+    if (!session) return ctx.reply("⚠️ Session expired. Please send the PDF again.");
 
     clearAwaiting(ctx.from.id);
     await ctx.deleteMessage().catch(() => {});
@@ -243,10 +247,7 @@ module.exports = (bot) => {
     try {
       await sendProcessingFlow(ctx, async () => {
         const outPath = await tools.rotatePdf(session.filePath, deg, ctx.from.id);
-        await ctx.reply(
-          `✅ <b>PDF rotated!</b> <i>(${deg}° clockwise)</i>`,
-          { parse_mode: "HTML" }
-        );
+        await ctx.reply(`✅ <b>PDF rotated!</b> <i>(${deg}° clockwise)</i>`, { parse_mode: "HTML" });
         await ctx.replyWithDocument({ source: outPath, filename: "rotated_" + session.fileName });
         fs.unlink(outPath, () => {});
       });
@@ -257,7 +258,7 @@ module.exports = (bot) => {
     }
   });
 
-  // ---- Handles text replies for actions awaiting input ----
+  // ---- Text reply handler ----
   bot.on("text", async (ctx, next) => {
     if (ctx.message.text.startsWith("/")) return next();
 
@@ -266,10 +267,11 @@ module.exports = (bot) => {
 
     const awaiting = session.awaiting;
     const input = ctx.message.text.trim();
+    const promptMessageId = session.promptMessageId;
     clearAwaiting(ctx.from.id);
 
     try {
-      await sendProcessingFlow(ctx, async () => {
+      await sendProcessingFlowWithCleanup(ctx, promptMessageId, async () => {
         if (awaiting === "rename") {
           const { newPath, newFileName } = tools.renamePdf(session.filePath, input);
           await ctx.reply("✅ <b>PDF renamed successfully!</b>", { parse_mode: "HTML" });
@@ -310,8 +312,8 @@ module.exports = (bot) => {
 
         else if (awaiting === "add_link") {
           if (!/^https?:\/\//i.test(input)) {
-            clearAwaiting(ctx.from.id);
-            return ctx.reply("⚠️ Please provide a valid URL starting with http:// or https://. Tap the button again.");
+            await ctx.reply("⚠️ Please provide a valid URL starting with http:// or https://. Tap the button again.");
+            return;
           }
           const outPath = await tools.addLink(session.filePath, input, ctx.from.id);
           await ctx.reply("✅ <b>Link added to PDF!</b>", { parse_mode: "HTML" });
@@ -336,7 +338,7 @@ module.exports = (bot) => {
     }
   });
 
-  // ---- /done finishes merge collection ----
+  // ---- /done for merge ----
   bot.command("done", async (ctx) => {
     const session = getSession(ctx.from.id);
     if (!session || session.awaiting !== "merge_collect") {
@@ -361,7 +363,7 @@ module.exports = (bot) => {
     }
   });
 
-  // ---- /cancel aborts any pending action ----
+  // ---- /cancel ----
   bot.command("cancel", (ctx) => {
     clearAwaiting(ctx.from.id);
     ctx.reply("❌ Cancelled.");
