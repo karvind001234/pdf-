@@ -3,6 +3,12 @@ const supabase = require("../lib/supabaseClient");
 const fs = require("fs");
 const path = require("path");
 
+// Helper: delete message silently
+async function del(telegram, chatId, msgId) {
+  if (!msgId || !chatId) return;
+  await telegram.deleteMessage(chatId, msgId).catch(() => {});
+}
+
 // ---- Admin check via Supabase ----
 async function isAdmin(userId) {
   const { data } = await supabase
@@ -24,7 +30,7 @@ async function addAdmin(userId) {
   await supabase.from("admins").insert({ id: String(userId) });
 }
 
-// Admin panel main menu keyboard
+// Admin panel keyboard
 function adminKeyboard() {
   return {
     reply_markup: {
@@ -67,14 +73,20 @@ async function notifyAdminsNewUser(telegram, user, totalUsers) {
   }
 }
 
+// Track admin prompt messages for cleanup
+const adminPrompts = new Map(); // userId -> { promptMsgId, chatId, action }
+
 module.exports = { notifyAdminsNewUser };
 
 module.exports.register = (bot) => {
+
   // ---- /pdadmin command ----
   bot.command("pdadmin", async (ctx) => {
     const userId = ctx.from.id;
 
-    // Check if no admin exists yet → first user becomes owner
+    // Delete user's /pdadmin command message
+    await del(ctx.telegram, ctx.chat.id, ctx.message.message_id);
+
     const first = await isFirstAdmin();
     if (first) {
       await addAdmin(userId);
@@ -84,12 +96,8 @@ module.exports.register = (bot) => {
       );
     }
 
-    // Check if current user is admin
     const admin = await isAdmin(userId);
-    if (!admin) {
-      // Silent deny — don't reveal the command exists to others
-      return;
-    }
+    if (!admin) return; // Silent deny
 
     return ctx.reply(
       "🛡 <b>Admin Panel</b>\n<i>Welcome, Admin. Choose an action below:</i>",
@@ -128,7 +136,10 @@ module.exports.register = (bot) => {
           `📄 <b>Total PDFs Processed:</b> ${globalProcessed}\n\n` +
           "<b>🏆 Top 5 Users:</b>\n" + topList;
 
-        await ctx.reply(msg, { parse_mode: "HTML", ...adminKeyboard() });
+        // Edit the existing panel message instead of sending new one
+        await ctx.editMessageText(msg, { parse_mode: "HTML", ...adminKeyboard() }).catch(async () => {
+          await ctx.reply(msg, { parse_mode: "HTML", ...adminKeyboard() });
+        });
       } catch (e) {
         await ctx.reply("⚠️ Error fetching stats: " + e.message);
       }
@@ -144,7 +155,7 @@ module.exports.register = (bot) => {
           .order("pdfs_processed", { ascending: false });
 
         if (!users || users.length === 0) {
-          return ctx.reply("⚠️ No users found.", adminKeyboard());
+          return ctx.editMessageText("⚠️ No users found.", { parse_mode: "HTML", ...adminKeyboard() }).catch(() => {});
         }
 
         const lines = users.map(
@@ -171,10 +182,12 @@ module.exports.register = (bot) => {
         for (const file of files) {
           try { fs.unlinkSync(path.join(TEMP_DIR, file)); deleted++; } catch (_) {}
         }
-        await ctx.reply(
+        await ctx.editMessageText(
           `🗑 <b>Temp folder cleared.</b>\n<i>${deleted} file(s) deleted.</i>`,
           { parse_mode: "HTML", ...adminKeyboard() }
-        );
+        ).catch(async () => {
+          await ctx.reply(`🗑 <b>Temp folder cleared.</b>\n<i>${deleted} file(s) deleted.</i>`, { parse_mode: "HTML", ...adminKeyboard() });
+        });
       } catch (e) {
         await ctx.reply("⚠️ Error clearing temp: " + e.message);
       }
@@ -183,23 +196,21 @@ module.exports.register = (bot) => {
 
     // ---- Broadcast ----
     if (action === "broadcast") {
-      await ctx.reply(
+      const sent = await ctx.reply(
         "<b>📢 Broadcast Mode</b>\n\nSend the message to broadcast to all users.\n<i>(Type /cancel to abort)</i>",
         { parse_mode: "HTML", reply_markup: { force_reply: true, selective: true } }
       );
-      const admSessions = global._adminSessions || (global._adminSessions = new Map());
-      admSessions.set(String(ctx.from.id), "broadcast");
+      adminPrompts.set(String(ctx.from.id), { promptMsgId: sent.message_id, chatId: ctx.chat.id, action: "broadcast" });
       return;
     }
 
     // ---- Reset Global Stats ----
     if (action === "reset_stats") {
-      await ctx.reply(
+      const sent = await ctx.reply(
         "⚠️ <b>Are you sure?</b> This will reset ALL global PDF stats.\n\nType <code>CONFIRM RESET</code> to proceed, or /cancel to abort.",
         { parse_mode: "HTML", reply_markup: { force_reply: true, selective: true } }
       );
-      const admSessions = global._adminSessions || (global._adminSessions = new Map());
-      admSessions.set(String(ctx.from.id), "reset_stats");
+      adminPrompts.set(String(ctx.from.id), { promptMsgId: sent.message_id, chatId: ctx.chat.id, action: "reset_stats" });
       return;
     }
 
@@ -212,23 +223,26 @@ module.exports.register = (bot) => {
 
   // ---- Admin text input handler ----
   bot.on("text", async (ctx, next) => {
-    const admSessions = global._adminSessions;
-    if (!admSessions) return next();
     if (!(await isAdmin(ctx.from.id))) return next();
 
-    const pendingAction = admSessions.get(String(ctx.from.id));
-    if (!pendingAction) return next();
+    const pending = adminPrompts.get(String(ctx.from.id));
+    if (!pending) return next();
 
     const text = ctx.message.text.trim();
+    const userMsgId = ctx.message.message_id;
+    const { promptMsgId, chatId, action } = pending;
 
-    if (text === "/cancel") {
-      admSessions.delete(String(ctx.from.id));
-      return ctx.reply("❌ Cancelled.", adminKeyboard());
+    // Always delete prompt + user reply
+    adminPrompts.delete(String(ctx.from.id));
+    await del(ctx.telegram, chatId, promptMsgId);
+    await del(ctx.telegram, chatId, userMsgId);
+
+    if (text === "/cancel" || text.startsWith("/cancel")) {
+      return ctx.reply("❌ <b>Cancelled.</b>", { parse_mode: "HTML", ...adminKeyboard() });
     }
 
     // ---- Broadcast ----
-    if (pendingAction === "broadcast") {
-      admSessions.delete(String(ctx.from.id));
+    if (action === "broadcast") {
       try {
         const { data: users } = await supabase.from("users").select("id");
         if (!users || users.length === 0) {
@@ -252,10 +266,9 @@ module.exports.register = (bot) => {
     }
 
     // ---- Reset Stats ----
-    if (pendingAction === "reset_stats") {
-      admSessions.delete(String(ctx.from.id));
+    if (action === "reset_stats") {
       if (text !== "CONFIRM RESET") {
-        return ctx.reply("❌ Reset cancelled — confirmation text did not match.", adminKeyboard());
+        return ctx.reply("❌ <b>Reset cancelled</b> — confirmation text did not match.", { parse_mode: "HTML", ...adminKeyboard() });
       }
       try {
         await supabase.from("global_stats").update({ total_pdfs_processed: 0 }).eq("id", 1);

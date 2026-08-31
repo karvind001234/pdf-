@@ -5,6 +5,7 @@ const {
   clearAwaiting,
   setSession,
   setPromptMessageId,
+  addMergeStatusMsgId,
 } = require("../lib/session");
 const { ACTIONS } = require("../lib/actions");
 const tools = require("../lib/pdfTools");
@@ -21,6 +22,12 @@ const PROMPTS = {
   add_link:      "<b>🔗 Enter the URL to add as a link.</b>\n<i>(Type /cancel to abort)</i>",
 };
 
+// Helper: delete a message silently
+async function del(telegram, chatId, msgId) {
+  if (!msgId) return;
+  await telegram.deleteMessage(chatId, msgId).catch(() => {});
+}
+
 // Send ⏳ → edit to 🤚 → run task → delete processing msg
 async function sendProcessingFlow(ctx, task) {
   const processingMsg = await ctx.reply("⏳ <b>Processing your PDF...</b>", { parse_mode: "HTML" });
@@ -31,22 +38,17 @@ async function sendProcessingFlow(ctx, task) {
     null,
     "🤚 <b>Please wait.</b>",
     { parse_mode: "HTML" }
-  );
+  ).catch(() => {});
 
   await task();
 
-  await ctx.telegram.deleteMessage(ctx.chat.id, processingMsg.message_id).catch(() => {});
+  await del(ctx.telegram, ctx.chat.id, processingMsg.message_id);
 }
 
 // Delete prompt + user message, then run processing
 async function sendProcessingFlowWithCleanup(ctx, promptMessageId, task) {
-  // Delete bot's prompt message
-  if (promptMessageId) {
-    await ctx.telegram.deleteMessage(ctx.chat.id, promptMessageId).catch(() => {});
-  }
-  // Delete user's reply message
-  await ctx.telegram.deleteMessage(ctx.chat.id, ctx.message.message_id).catch(() => {});
-
+  await del(ctx.telegram, ctx.chat.id, promptMessageId);
+  await del(ctx.telegram, ctx.chat.id, ctx.message.message_id);
   await sendProcessingFlow(ctx, task);
 }
 
@@ -74,7 +76,7 @@ module.exports = (bot) => {
       return;
     }
 
-    // ---- ROTATE: inline keyboard ----
+    // ---- ROTATE ----
     if (actionId === "rotate") {
       setAwaiting(ctx.from.id, "rotate");
       return ctx.reply("🔄 <b>Select the rotation angle (clockwise):</b>", {
@@ -86,9 +88,7 @@ module.exports = (bot) => {
               { text: "180°", callback_data: "rotate_angle:180" },
               { text: "270°", callback_data: "rotate_angle:270" },
             ],
-            [
-              { text: "❌ Cancel", callback_data: "rotate_angle:cancel", style: "danger" },
-            ],
+            [{ text: "❌ Cancel", callback_data: "rotate_angle:cancel", style: "danger" }],
           ],
         },
       });
@@ -96,15 +96,76 @@ module.exports = (bot) => {
 
     // ---- MERGE ----
     if (actionId === "merge") {
-      setSession(ctx.from.id, { mergeFiles: [session.filePath] });
+      setSession(ctx.from.id, { mergeFiles: [session.filePath], mergeStatusMsgIds: [] });
       setAwaiting(ctx.from.id, "merge_collect");
-      return ctx.reply(
-        "🧩 Merge mode ON. Send all the PDFs you want to merge.\nType /done when finished. (/cancel to abort)"
+      const sent = await ctx.reply(
+        "<b>🧩 Merge mode ON. Send all the PDFs you want to merge.</b>\n<i>Type /done when finished. (/cancel to abort)</i>",
+        { parse_mode: "HTML" }
       );
+      setPromptMessageId(ctx.from.id, sent.message_id);
+      return;
     }
 
-    // ---- Instant actions ----
-    try {
+    // ---- UNLOCK ----
+    if (actionId === "unlock") {
+      try {
+        await sendProcessingFlow(ctx, async () => {
+          const outPath = await tools.unlockPdf(session.filePath, ctx.from.id);
+          await ctx.reply("✅ <b>PDF unlocked successfully!</b>", { parse_mode: "HTML" });
+          await ctx.replyWithDocument({ source: outPath, filename: "unlocked_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        });
+        await statsStore.incrementProcessed(ctx.from.id);
+      } catch (e) {
+        console.error("❌ unlock error:", e);
+        await ctx.reply(
+          "❌ <b>Could not unlock this PDF.</b>\n<i>It may use a user password that requires a key to remove.</i>",
+          { parse_mode: "HTML" }
+        );
+      }
+      return;
+    }
+
+    // ---- COMPRESS: show level selector ----
+    if (actionId === "compress") {
+      setAwaiting(ctx.from.id, "compress_level");
+      return ctx.reply("🗜 <b>Select compression level:</b>", {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "🟢 Low", callback_data: "compress_level:low" },
+              { text: "🟡 Medium", callback_data: "compress_level:medium" },
+              { text: "🔴 High", callback_data: "compress_level:high" },
+            ],
+            [{ text: "❌ Cancel", callback_data: "compress_level:cancel", style: "danger" }],
+          ],
+        },
+      });
+    }
+
+    // ---- METADATA: show field selector ----
+    if (actionId === "metadata") {
+      setAwaiting(ctx.from.id, "metadata_field");
+      return ctx.reply("✏️ <b>Edit PDF Metadata</b>\n<i>Select which field to edit:</i>", {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "📝 Title", callback_data: "metadata_field:title" },
+              { text: "👤 Author", callback_data: "metadata_field:author" },
+            ],
+            [
+              { text: "📌 Subject", callback_data: "metadata_field:subject" },
+              { text: "🔑 Keywords", callback_data: "metadata_field:keywords" },
+            ],
+            [{ text: "❌ Cancel", callback_data: "metadata_field:cancel", style: "danger" }],
+          ],
+        },
+      });
+    }
+
+
       if (actionId === "info") {
         await sendProcessingFlow(ctx, async () => {
           const info = await tools.getPdfInfo(session.filePath);
@@ -134,21 +195,6 @@ module.exports = (bot) => {
         return;
       }
 
-      if (actionId === "compress") {
-        await sendProcessingFlow(ctx, async () => {
-          const outPath = await tools.compressPdf(session.filePath, ctx.from.id);
-          const beforeKb = (fs.statSync(session.filePath).size / 1024).toFixed(1);
-          const afterKb = (fs.statSync(outPath).size / 1024).toFixed(1);
-          await ctx.reply(
-            `✅ <b>PDF compressed!</b> <i>(${beforeKb} KB → ${afterKb} KB)</i>`,
-            { parse_mode: "HTML" }
-          );
-          await ctx.replyWithDocument({ source: outPath, filename: "compressed_" + session.fileName });
-          fs.unlink(outPath, () => {});
-        });
-        await statsStore.incrementProcessed(ctx.from.id);
-        return;
-      }
 
       if (actionId === "extract_text") {
         await sendProcessingFlow(ctx, async () => {
@@ -230,6 +276,7 @@ module.exports = (bot) => {
   bot.action(/rotate_angle:(.+)/, async (ctx) => {
     await ctx.answerCbQuery();
     const val = ctx.match[1];
+    const chatId = ctx.chat.id;
 
     if (val === "cancel") {
       clearAwaiting(ctx.from.id);
@@ -242,6 +289,7 @@ module.exports = (bot) => {
     if (!session) return ctx.reply("⚠️ Session expired. Please send the PDF again.");
 
     clearAwaiting(ctx.from.id);
+    // Delete the rotate keyboard message
     await ctx.deleteMessage().catch(() => {});
 
     try {
@@ -258,6 +306,141 @@ module.exports = (bot) => {
     }
   });
 
+  // ---- Compress level handler ----
+  bot.action(/compress_level:(.+)/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const level = ctx.match[1];
+
+    if (level === "cancel") {
+      clearAwaiting(ctx.from.id);
+      await ctx.deleteMessage().catch(() => {});
+      return ctx.reply("❌ <b>Cancelled.</b>", { parse_mode: "HTML" });
+    }
+
+    const session = getSession(ctx.from.id);
+    if (!session) return ctx.reply("⚠️ Session expired. Please send the PDF again.");
+
+    clearAwaiting(ctx.from.id);
+    await ctx.deleteMessage().catch(() => {});
+
+    // qpdf args per level
+    const levelArgs = {
+      low:    ["--compress-streams=y", "--object-streams=generate"],
+      medium: ["--compress-streams=y", "--recompress-flate", "--object-streams=generate"],
+      high:   ["--compress-streams=y", "--recompress-flate", "--compression-level=9", "--object-streams=generate"],
+    };
+
+    const levelLabel = { low: "🟢 Low", medium: "🟡 Medium", high: "🔴 High" };
+
+    try {
+      await sendProcessingFlow(ctx, async () => {
+        const outPath = await tools.compressPdfLevel(session.filePath, ctx.from.id, levelArgs[level]);
+        const beforeKb = (fs.statSync(session.filePath).size / 1024).toFixed(1);
+        const afterKb = (fs.statSync(outPath).size / 1024).toFixed(1);
+        const saved = (((session.filePath ? fs.statSync(session.filePath).size : 0) - fs.statSync(outPath).size) / fs.statSync(session.filePath).size * 100).toFixed(0);
+        await ctx.reply(
+          `✅ <b>PDF compressed!</b> <i>(${levelLabel[level]})</i>\n📦 <code>${beforeKb} KB → ${afterKb} KB</code> <i>(${saved}% smaller)</i>`,
+          { parse_mode: "HTML" }
+        );
+        await ctx.replyWithDocument({ source: outPath, filename: "compressed_" + session.fileName });
+        fs.unlink(outPath, () => {});
+      });
+      await statsStore.incrementProcessed(ctx.from.id);
+    } catch (e) {
+      console.error("❌ compress error:", e);
+      await ctx.reply("⚠️ Something went wrong while compressing. Please try again.");
+    }
+  });
+
+  // ---- Metadata field selector handler ----
+  bot.action(/metadata_field:(.+)/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const field = ctx.match[1];
+
+    if (field === "cancel") {
+      clearAwaiting(ctx.from.id);
+      await ctx.deleteMessage().catch(() => {});
+      return ctx.reply("❌ <b>Cancelled.</b>", { parse_mode: "HTML" });
+    }
+
+    const session = getSession(ctx.from.id);
+    if (!session) return ctx.reply("⚠️ Session expired. Please send the PDF again.");
+
+    const fieldLabels = {
+      title: "📝 Title",
+      author: "👤 Author",
+      subject: "📌 Subject",
+      keywords: "🔑 Keywords",
+    };
+
+    // Delete field selector keyboard
+    await ctx.deleteMessage().catch(() => {});
+
+    // Save which field we're editing
+    setSession(ctx.from.id, { metadataField: field });
+    setAwaiting(ctx.from.id, "metadata_input");
+
+    const sent = await ctx.reply(
+      `<b>${fieldLabels[field]}</b>\n<b>Enter new value:</b>\n<i>(Type /cancel to abort)</i>`,
+      { parse_mode: "HTML", reply_markup: { force_reply: true, selective: true } }
+    );
+    setPromptMessageId(ctx.from.id, sent.message_id);
+  });
+
+  // ---- Document handler for merge mode ----
+  bot.on("document", async (ctx, next) => {
+    const session = getSession(ctx.from.id);
+    if (!session || session.awaiting !== "merge_collect") return next();
+
+    const doc = ctx.message.document;
+    const isPdf =
+      doc.mime_type === "application/pdf" ||
+      (doc.file_name && doc.file_name.toLowerCase().endsWith(".pdf"));
+    if (!isPdf) return next();
+
+    const path = require("path");
+    const https = require("https");
+    const TEMP_DIR = path.join(__dirname, "..", "temp");
+
+    function downloadFile(url, destPath) {
+      return new Promise((resolve, reject) => {
+        const file = require("fs").createWriteStream(destPath);
+        https.get(url, (response) => {
+          if (response.statusCode !== 200) { reject(new Error(`Download failed: ${response.statusCode}`)); return; }
+          response.pipe(file);
+          file.on("finish", () => file.close(resolve));
+        }).on("error", (err) => { fs.unlink(destPath, () => {}); reject(err); });
+      });
+    }
+
+    try {
+      const fileLink = await ctx.telegram.getFileLink(doc.file_id);
+      const safeName = `${ctx.from.id}_merge_${Date.now()}_${doc.file_name || "file.pdf"}`;
+      const filePath = path.join(TEMP_DIR, safeName);
+      await downloadFile(fileLink.href, filePath);
+
+      session.mergeFiles.push(filePath);
+
+      // Delete user's uploaded PDF message
+      await del(ctx.telegram, ctx.chat.id, ctx.message.message_id);
+
+      // Delete previous status message
+      if (session.lastMergeStatusMsgId) {
+        await del(ctx.telegram, ctx.chat.id, session.lastMergeStatusMsgId);
+      }
+
+      // Send new status message
+      const statusMsg = await ctx.reply(
+        `✅ <b>Added!</b> <i>(${session.mergeFiles.length} files so far)</i>\n<i>Send more PDFs or type /done when finished.</i>`,
+        { parse_mode: "HTML" }
+      );
+      session.lastMergeStatusMsgId = statusMsg.message_id;
+    } catch (e) {
+      console.error("merge collect error:", e);
+      await ctx.reply("⚠️ Error adding this PDF. Please try again.");
+    }
+  });
+
   // ---- Text reply handler ----
   bot.on("text", async (ctx, next) => {
     if (ctx.message.text.startsWith("/")) return next();
@@ -266,6 +449,8 @@ module.exports = (bot) => {
     if (!session || !session.awaiting) return next();
 
     const awaiting = session.awaiting;
+    if (awaiting === "merge_collect") return next();
+
     const input = ctx.message.text.trim();
     const promptMessageId = session.promptMessageId;
     clearAwaiting(ctx.from.id);
@@ -329,6 +514,25 @@ module.exports = (bot) => {
             fs.unlink(outputs[i], () => {});
           }
         }
+
+        else if (awaiting === "metadata_input") {
+          const field = session.metadataField;
+          const fieldLabels = {
+            title: "📝 Title",
+            author: "👤 Author",
+            subject: "📌 Subject",
+            keywords: "🔑 Keywords",
+          };
+          const metadata = {};
+          metadata[field] = input;
+          const outPath = await tools.editMetadata(session.filePath, metadata, ctx.from.id);
+          await ctx.reply(
+            `✅ <b>Metadata updated!</b>\n${fieldLabels[field]}: <code>${escapeHtml(input)}</code>`,
+            { parse_mode: "HTML" }
+          );
+          await ctx.replyWithDocument({ source: outPath, filename: "edited_" + session.fileName });
+          fs.unlink(outPath, () => {});
+        }
       });
 
       await statsStore.incrementProcessed(ctx.from.id);
@@ -348,7 +552,15 @@ module.exports = (bot) => {
       return ctx.reply("⚠️ You need to send at least 2 PDFs to merge.");
     }
 
+    const promptMessageId = session.promptMessageId;
+    const lastStatusMsgId = session.lastMergeStatusMsgId;
     clearAwaiting(ctx.from.id);
+
+    // Delete: bot's merge prompt + last status msg + user's /done command
+    await del(ctx.telegram, ctx.chat.id, promptMessageId);
+    await del(ctx.telegram, ctx.chat.id, lastStatusMsgId);
+    await del(ctx.telegram, ctx.chat.id, ctx.message.message_id);
+
     try {
       await sendProcessingFlow(ctx, async () => {
         const outPath = await tools.mergePdfs(session.mergeFiles, ctx.from.id);
@@ -364,9 +576,18 @@ module.exports = (bot) => {
   });
 
   // ---- /cancel ----
-  bot.command("cancel", (ctx) => {
+  bot.command("cancel", async (ctx) => {
+    const session = getSession(ctx.from.id);
+    const promptMessageId = session && session.promptMessageId;
+    const lastStatusMsgId = session && session.lastMergeStatusMsgId;
+
+    // Delete bot's prompt + last status msg + user's /cancel
+    await del(ctx.telegram, ctx.chat.id, promptMessageId);
+    await del(ctx.telegram, ctx.chat.id, lastStatusMsgId);
+    await del(ctx.telegram, ctx.chat.id, ctx.message.message_id);
+
     clearAwaiting(ctx.from.id);
-    ctx.reply("❌ Cancelled.");
+    await ctx.reply("❌ <b>Cancelled.</b>", { parse_mode: "HTML" });
   });
 };
 
